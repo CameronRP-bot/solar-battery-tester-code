@@ -28,6 +28,9 @@ const (
 	pinLedR                = "GPIO6"
 	pinLedG                = "GPIO5"
 	pinLedB                = "GPIO7"
+	// SW2, through R39 to ground with no pull-up on the board: active low,
+	// using the Pi's own pull-up.
+	pinButton = "GPIO8"
 
 	pinCCLoad1 = "GPIO21"
 	pinCCLoad2 = "GPIO26"
@@ -59,7 +62,9 @@ type hardware struct {
 	ledG     gpio.PinOut
 	ledB     gpio.PinOut
 	ccLoads  [6]gpio.PinOut
+	button   gpio.PinIn
 	ledChan  chan [3]led
+	display  *display
 
 	chargeMonitor    *INA219
 	dischargeMonitor *INA219
@@ -102,20 +107,14 @@ func newHardware() (*hardware, error) {
 		*pd.pin = p
 	}
 
-	// inputPinDefs := []struct {
-	// 	name string
-	// 	pin  *gpio.PinIn
-	// }{}
-	// for _, pd := range inputPinDefs {
-	// 	p := gpioreg.ByName(pd.name)
-	// 	if p == nil {
-	// 		return nil, fmt.Errorf("GPIO pin %s not found", pd.name)
-	// 	}
-	// 	if err := p.In(gpio.Float, gpio.NoEdge); err != nil {
-	// 		return nil, fmt.Errorf("set %s as input: %v", pd.name, err)
-	// 	}
-	// 	*pd.pin = p
-	// }
+	button := gpioreg.ByName(pinButton)
+	if button == nil {
+		return nil, fmt.Errorf("GPIO pin %s not found", pinButton)
+	}
+	if err := button.In(gpio.PullUp, gpio.NoEdge); err != nil {
+		return nil, fmt.Errorf("set %s as input: %v", pinButton, err)
+	}
+	hw.button = button
 
 	hw.chargeMonitor = &INA219{dev: &i2c.Dev{Bus: bus, Addr: i2cAddrINA219Charge}, ShuntOhms: pcbShuntOhms}
 	if err := hw.chargeMonitor.init(); err != nil {
@@ -128,6 +127,8 @@ func newHardware() (*hardware, error) {
 	}
 
 	hw.adc = &ADS1115{dev: &i2c.Dev{Bus: bus, Addr: i2cAddrADS1115}}
+
+	hw.display = newDisplay(bus)
 
 	hw.ledChan = make(chan [3]led)
 	go ledHandler(hw, hw.ledChan)
@@ -159,6 +160,11 @@ func (hw *hardware) setShortCircuit(enable bool) error {
 
 func (hw *hardware) setFan(enable bool) error {
 	return hw.enFan.Out(gpioLevel(enable))
+}
+
+// buttonPressed reports whether the button is being held down right now.
+func (hw *hardware) buttonPressed() bool {
+	return hw.button.Read() == gpio.Low
 }
 
 type led struct {
@@ -780,6 +786,9 @@ func (hw *hardware) runMonitorTest(battStateChan chan BatteryStatus, dataDir str
 	}
 }
 
+// waitForCellsToBalance leaves the pack idle while its own firmware balances the
+// cells, until they are balanced. It fails a pack with a cell below minCellMV, or
+// whose cells aren't coming together fast enough (see balanceMonitor).
 func (hw *hardware) waitForCellsToBalance(battStateChan chan BatteryStatus, dataDir string, duration int) error {
 	log.Println("Waiting for cells to balance.")
 	<-battStateChan
@@ -800,10 +809,11 @@ func (hw *hardware) waitForCellsToBalance(battStateChan chan BatteryStatus, data
 	}
 	defer csvCleanup()
 
-	timeout := time.After(24 * time.Hour)
+	timeout := time.After(balanceMaxDuration)
 	if duration > 0 {
 		timeout = time.After(time.Duration(duration) * time.Minute)
 	}
+	monitor := newBalanceMonitor(time.Now())
 	var lastReportTime time.Time
 	for {
 		select {
@@ -812,7 +822,7 @@ func (hw *hardware) waitForCellsToBalance(battStateChan chan BatteryStatus, data
 				log.Info("Exiting balancing sequence early for quick test.")
 				return nil
 			}
-			return fmt.Errorf("balance sequence timed out after 24 hours")
+			return fmt.Errorf("balance sequence timed out after %s", balanceMaxDuration)
 		case <-time.After(time.Minute):
 			log.Info("Message taking too long, something is wrong.")
 			return errors.New("no more messages from battery")
@@ -823,16 +833,22 @@ func (hw *hardware) waitForCellsToBalance(battStateChan chan BatteryStatus, data
 				return err
 			}
 
-			// TODO: Wait until all the cells are all balanced
+			// A cell that's too low fails the pack whether or not it's
+			// balancing; one that's balanced but low is no better.
+			if err := monitor.add(time.Now(), batteryState); err != nil {
+				return err
+			}
 
-			if !cellsBalancing(batteryState) {
+			// A low cell gets its full count of readings before the pack can
+			// pass, even when it's already balanced.
+			if !cellsBalancing(batteryState) && !monitor.cellLow() {
 				log.Info("All cells are balanced.")
 				return nil
 			}
 
 			if time.Since(lastReportTime) > logRate {
 				lastReportTime = time.Now()
-				log.Printf("Discharging: %.2fV %.2fA", hardwareState.dischargeVoltage, hardwareState.dischargeCurrent)
+				log.Printf("Balancing: cells %dmV, %dmV, %dmV", batteryState.Cell1mV, batteryState.Cell2mV, batteryState.Cell3mV)
 			}
 		}
 	}
@@ -959,16 +975,76 @@ const cellCount = 3
 // CELLBAL1 bits CB1..CB5, set while the BQ76920 is bleeding charge off a cell.
 const cellBalanceMask = 0x1F
 
+// balanceBitCells maps the CELLBAL1 bits to the pack's cells. A 3S pack uses
+// the BQ76920's VC0-VC1, VC1-VC2 and VC4-VC5 inputs (the battery firmware's
+// cellShouldBePopulated), so cell 3 is balanced by CB5, not CB3.
+var balanceBitCells = [cellCount]struct {
+	bit  byte
+	cell string
+}{{0x01, "1"}, {0x02, "2"}, {0x10, "3"}}
+
+// balancingCells names the cells being bled, joined with "+", or "" for none.
+func balancingCells(batteryState BatteryStatus) string {
+	var cells []string
+	for _, b := range balanceBitCells {
+		if batteryState.BQStat[1]&b.bit != 0 {
+			cells = append(cells, b.cell)
+		}
+	}
+	return strings.Join(cells, "+")
+}
+
 // cellsBalancing reports whether the BQ76920 is currently balancing any of the cells.
 func cellsBalancing(batteryState BatteryStatus) bool {
 	return batteryState.BQStat[1]&cellBalanceMask != 0
 }
 
+// quickBudget shares a quick test's duration (in minutes) between the parts
+// of a step. With no duration it's unlimited: minutesLeft is 0, which the
+// sequences read as "no limit", and it's never spent.
+type quickBudget struct {
+	deadline time.Time
+}
+
+func newQuickBudget(duration int) quickBudget {
+	if duration <= 0 {
+		return quickBudget{}
+	}
+	return quickBudget{deadline: time.Now().Add(time.Duration(duration) * time.Minute)}
+}
+
+func (b quickBudget) spent() bool {
+	return !b.deadline.IsZero() && !time.Now().Before(b.deadline)
+}
+
+// minutesLeft is what's left, rounded up and at least a minute (0 is "no
+// limit" to the sequences, so a nearly spent budget mustn't round down to it).
+func (b quickBudget) minutesLeft() int {
+	if b.deadline.IsZero() {
+		return 0
+	}
+	return max(1, int(math.Ceil(time.Until(b.deadline).Minutes())))
+}
+
+// storageWindowError is runStorageSeq finishing without the pack resting in the
+// storage window. Unlike its other errors -- a charge or discharge that timed out,
+// the battery going quiet -- nothing went wrong with the test itself: the pack just
+// didn't end up where it was aimed. The full test carries on past it and leaves the
+// call to the server, which has the readings.
+type storageWindowError struct {
+	err error
+}
+
+func (e storageWindowError) Error() string { return e.err.Error() }
+
+func (e storageWindowError) Unwrap() error { return e.err }
+
 // runStorageSeq leaves the pack resting between socMinVolt and socMaxVolt (the
 // 20% and 30% SOC voltages). It charges to storageChargeOvershoot above the
 // middle of that window, lets the pack settle, and then either charges to a
 // slightly higher target or discharges back down to socMinVolt until the
-// settled voltage lands inside the window.
+// settled voltage lands inside the window. A pack that won't settle in the window
+// is a storageWindowError.
 func (hw *hardware) runStorageSeq(battStateChan chan BatteryStatus, dataDir string, socMinVolt, socMaxVolt float64, duration int) error {
 	if socMinVolt >= socMaxVolt {
 		return fmt.Errorf("invalid storage window: min voltage %.2fV is not below max voltage %.2fV", socMinVolt, socMaxVolt)
@@ -984,12 +1060,21 @@ func (hw *hardware) runStorageSeq(battStateChan chan BatteryStatus, dataDir stri
 	log.Infof("Running storage sequence, aiming for %.2fV resting (accepting %.2fV to %.2fV, cells %.3fV to %.3fV).",
 		targetVoltage, socMinVolt, socMaxVolt, cellMinVolt, cellMaxVolt)
 
-	if err := hw.runChargeSeq(battStateChan, chargeTarget, dataDir, "storage_charge", 0); err != nil {
+	// For a quick test (duration > 0) the whole step shares one budget of
+	// duration minutes: each charge, settle and discharge gets what's left of
+	// it, and the step ends once it's spent.
+	budget := newQuickBudget(duration)
+
+	if err := hw.runChargeSeq(battStateChan, chargeTarget, dataDir, "storage_charge", budget.minutesLeft()); err != nil {
 		return fmt.Errorf("storage charge failed: %v", err)
 	}
 
 	for attempt := 1; attempt <= storageMaxAttempts; attempt++ {
-		batteryState, earlyExit, err := hw.settleAndReadBattery(battStateChan, dataDir, fmt.Sprintf("storage_settle_%d", attempt), duration)
+		if budget.spent() {
+			log.Info("Exiting storage sequence early for quick test.")
+			return nil
+		}
+		batteryState, earlyExit, err := hw.settleAndReadBattery(battStateChan, dataDir, fmt.Sprintf("storage_settle_%d", attempt), budget.minutesLeft())
 		if err != nil {
 			return err
 		}
@@ -1003,17 +1088,17 @@ func (hw *hardware) runStorageSeq(battStateChan chan BatteryStatus, dataDir stri
 		switch {
 		case restingVoltage < socMinVolt:
 			if chargeTarget >= storageChargeMaxVolt {
-				return fmt.Errorf("pack settled at %.2fV, below %.2fV, with the charge target already capped at %.1fV", restingVoltage, socMinVolt, storageChargeMaxVolt)
+				return storageWindowError{fmt.Errorf("pack settled at %.2fV, below %.2fV, with the charge target already capped at %.1fV", restingVoltage, socMinVolt, storageChargeMaxVolt)}
 			}
 			chargeTarget = math.Min(chargeTarget+storageChargeStep, storageChargeMaxVolt)
 			log.Infof("Below %.2fV. Charging again to %.2fV.", socMinVolt, chargeTarget)
-			if err := hw.runChargeSeq(battStateChan, chargeTarget, dataDir, "storage_charge", 0); err != nil {
+			if err := hw.runChargeSeq(battStateChan, chargeTarget, dataDir, "storage_charge", budget.minutesLeft()); err != nil {
 				return fmt.Errorf("storage charge failed: %v", err)
 			}
 
 		case restingVoltage > socMaxVolt:
 			log.Infof("Above %.2fV. Discharging to %.2fV.", socMaxVolt, socMinVolt)
-			if err := hw.dischargeToVoltage(battStateChan, dataDir, "storage_discharge", socMinVolt); err != nil {
+			if err := hw.dischargeToVoltage(battStateChan, dataDir, "storage_discharge", socMinVolt, budget.minutesLeft()); err != nil {
 				return fmt.Errorf("storage discharge failed: %v", err)
 			}
 
@@ -1021,14 +1106,14 @@ func (hw *hardware) runStorageSeq(battStateChan chan BatteryStatus, dataDir stri
 			// The pack is at a storage voltage. Check the cells got there too, as a
 			// pack that only looks right in total shouldn't be put into storage.
 			if err := checkCellsInRange(cells, cellMinVolt, cellMaxVolt); err != nil {
-				return fmt.Errorf("pack rested at %.2fV but %v. The pack needs balancing", restingVoltage, err)
+				return storageWindowError{fmt.Errorf("pack rested at %.2fV but %v. The pack needs balancing", restingVoltage, err)}
 			}
 			log.Infof("Storage sequence complete, pack resting at %.2fV.", restingVoltage)
 			return nil
 		}
 	}
 
-	return fmt.Errorf("pack did not settle between %.2fV and %.2fV after %d attempts", socMinVolt, socMaxVolt, storageMaxAttempts)
+	return storageWindowError{fmt.Errorf("pack did not settle between %.2fV and %.2fV after %d attempts", socMinVolt, socMaxVolt, storageMaxAttempts)}
 }
 
 // checkStorageState validates that the pack is in the right state to be put into storage
@@ -1174,7 +1259,7 @@ func checkCellsInRange(cells [cellCount]float64, minVolt, maxVolt float64) error
 // loads as it gets close so the discharge finishes at a low current. This is the
 // same tapering idea as the full discharge: ending on a heavy load leaves the
 // voltage to spike back up well above the target once the load is removed.
-func (hw *hardware) dischargeToVoltage(battStateChan chan BatteryStatus, dataDir, filePrefix string, targetVoltage float64) error {
+func (hw *hardware) dischargeToVoltage(battStateChan chan BatteryStatus, dataDir, filePrefix string, targetVoltage float64, duration int) error {
 	log.Printf("Discharging to %.2fV.", targetVoltage)
 	<-battStateChan
 
@@ -1199,10 +1284,17 @@ func (hw *hardware) dischargeToVoltage(battStateChan chan BatteryStatus, dataDir
 	defer cleanup()
 
 	timeout := time.After(12 * time.Hour)
+	if duration > 0 {
+		timeout = time.After(time.Duration(duration) * time.Minute)
+	}
 	var lastReportTime time.Time
 	for {
 		select {
 		case <-timeout:
+			if duration > 0 {
+				log.Info("Exiting discharge sequence early for quick test.")
+				return nil
+			}
 			return fmt.Errorf("discharge to %.2fV timed out after 12 hours", targetVoltage)
 		case <-time.After(time.Minute):
 			log.Info("Message taking too long, something is wrong.")
@@ -1283,6 +1375,7 @@ func writeCSVState(hardwareState *hardwareState, batteryState BatteryStatus, wri
 		fmtI(int(batteryState.IbatCCmA)),     // ibatCC_mA
 		batteryState.chargingStatus.String(), // chargingStatus
 		fmtBool(batteryState.HeaterOn),       // heater_on
+		balancingCells(batteryState),         // cellBalancing
 	}
 	if err := writer.Write(row); err != nil {
 		log.Warnf("Writing CSV row: %v", err)
@@ -1314,6 +1407,9 @@ func makeStateCSVWriter(dataDir, prefix string) (func(), *csv.Writer, error) {
 		"vbus_mV", "vbat_mV",
 		"ibus_mA", "ibat_mA", "ibatCC_mA",
 		"chargingStatus", "heater_on",
+		// Which cells the battery is bleeding to balance them, e.g. "3", or
+		// "" for none.
+		"cellBalancing",
 	}
 	if err := w.Write(header); err != nil {
 		return nil, nil, fmt.Errorf("writing CSV header: %v", err)

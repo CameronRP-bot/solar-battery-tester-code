@@ -41,3 +41,9 @@ url = "https://battery.example.com"
 
 username = "tester"
 password = "hunter2"
+
+[update]
+# Each time the tester starts it installs the latest release from GitHub, if
+# that's newer than what it's running, before testing any battery. Set this to
+# false to keep a tester on the version it has.
+# enabled = true

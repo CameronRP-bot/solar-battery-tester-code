@@ -4,7 +4,7 @@
 
 The client is a Raspberry Pi that is running the test on a battery. Once the test is done it will upload the results to the server where it will get a response back if the battery passed or failed.
 
-Sometimes the battery will fail early if it didn't pass the Short Circuit Protection or Over Current Detection.
+The tester only stops a test early for safety or a timeout: the Short Circuit or Over Current protection failing, the battery going quiet, a cell below 3.0V, or cells that aren't balancing. Whether the pack is good enough (capacity, cell matching and so on) is left to the server, so those limits can change without updating the testers. See `client/README.md`.
 
 It upload the battery logs along with the clients ID and test date for traceability.
 

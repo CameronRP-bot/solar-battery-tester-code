@@ -114,6 +114,16 @@ func (v *runVerdict) failures() []string {
 	return failed
 }
 
+// serverVerdictError is a run the test sequence finished but the server's checks
+// failed.
+type serverVerdictError struct {
+	err error
+}
+
+func (e serverVerdictError) Error() string { return e.err.Error() }
+
+func (e serverVerdictError) Unwrap() error { return e.err }
+
 // verdictError is the server's verdict as the error that ends a run, so a pack
 // the server failed flashes red like any other failure. nil when it passed.
 func (v *runVerdict) verdictError() error {
@@ -121,15 +131,15 @@ func (v *runVerdict) verdictError() error {
 		return nil
 	}
 	if failed := v.failures(); len(failed) > 0 {
-		return fmt.Errorf("the server's checks failed: %s", strings.Join(failed, "; "))
+		return serverVerdictError{fmt.Errorf("the server's checks failed: %s", strings.Join(failed, "; "))}
 	}
 	if len(v.Missing) > 0 {
 		// Nothing failed a limit because there was nothing to check: the run
 		// stopped before those readings were recorded.
-		return fmt.Errorf("the server couldn't check the run: it has no %s readings",
-			strings.Join(v.Missing, ", "))
+		return serverVerdictError{fmt.Errorf("the server couldn't check the run: it has no %s readings",
+			strings.Join(v.Missing, ", "))}
 	}
-	return fmt.Errorf("the server's checks failed: %s", v.Overall)
+	return serverVerdictError{fmt.Errorf("the server's checks failed: %s", v.Overall)}
 }
 
 // log prints the verdict, spelling out any check the server failed so the

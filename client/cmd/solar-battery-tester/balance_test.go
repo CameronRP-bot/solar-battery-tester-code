@@ -14,24 +14,24 @@ func cellsStatus(c1, c2, c3 uint16) BatteryStatus {
 }
 
 // runMonitor feeds a reading every 10s for d, with the spread from spreadAt,
-// and returns the first error and when it came.
-func runMonitor(d time.Duration, spreadAt func(t time.Duration) float64) (error, time.Duration) {
+// and returns when the first error came, and the error.
+func runMonitor(d time.Duration, spreadAt func(t time.Duration) float64) (time.Duration, error) {
 	start := time.Date(2026, 11, 17, 9, 0, 0, 0, time.UTC)
 	m := newBalanceMonitor(start)
 	for t := time.Duration(0); t <= d; t += readingInterval {
 		spread := spreadAt(t)
 		s := cellsStatus(3600, 3600, uint16(3600+math.Round(spread)))
 		if err := m.add(start.Add(t), s); err != nil {
-			return err, t
+			return t, err
 		}
 	}
-	return nil, 0
+	return 0, nil
 }
 
 func TestBalanceMonitorRate(t *testing.T) {
 	t.Run("balancing at the expected rate", func(t *testing.T) {
 		// 0.3mV/h, the slowest a healthy pack should go, with a count of noise.
-		err, at := runMonitor(12*time.Hour, func(t time.Duration) float64 {
+		at, err := runMonitor(12*time.Hour, func(t time.Duration) float64 {
 			noise := float64(int(t/readingInterval)%3 - 1)
 			return 900 - 0.3*t.Hours() + noise
 		})
@@ -41,7 +41,7 @@ func TestBalanceMonitorRate(t *testing.T) {
 	})
 
 	t.Run("stalled", func(t *testing.T) {
-		err, at := runMonitor(12*time.Hour, func(time.Duration) float64 { return 900 })
+		at, err := runMonitor(12*time.Hour, func(time.Duration) float64 { return 900 })
 		if err == nil || !strings.Contains(err.Error(), "too slowly") {
 			t.Fatalf("got %v, want a too slowly error", err)
 		}
@@ -52,7 +52,7 @@ func TestBalanceMonitorRate(t *testing.T) {
 	})
 
 	t.Run("getting worse", func(t *testing.T) {
-		err, _ := runMonitor(12*time.Hour, func(t time.Duration) float64 { return 100 + 5*t.Hours() })
+		_, err := runMonitor(12*time.Hour, func(t time.Duration) float64 { return 100 + 5*t.Hours() })
 		if err == nil {
 			t.Error("want an error for a spread that's growing")
 		}
@@ -60,7 +60,7 @@ func TestBalanceMonitorRate(t *testing.T) {
 
 	t.Run("first hour is ignored", func(t *testing.T) {
 		// Wildly settling for the first hour, then coming down steadily.
-		err, at := runMonitor(6*time.Hour, func(t time.Duration) float64 {
+		at, err := runMonitor(6*time.Hour, func(t time.Duration) float64 {
 			if t < time.Hour {
 				return 600 + 300*math.Sin(t.Minutes())
 			}

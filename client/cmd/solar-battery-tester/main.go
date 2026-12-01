@@ -19,6 +19,7 @@ package main
 import (
 	"archive/zip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -38,6 +39,9 @@ const (
 	logRate               = 10 * time.Minute
 	// How long the pack has to be silent before it counts as unplugged.
 	batteryRemovedAfter = 30 * time.Second
+	// How long the button is held to clear a failed test.
+	buttonHoldDuration = 3 * time.Second
+	buttonPollInterval = 50 * time.Millisecond
 )
 
 var log = logging.NewLogger("info")
@@ -60,11 +64,12 @@ type Args struct {
 	ServerPassword string `arg:"--server-password" help:"Password for the server's basic auth, overriding the config file"`
 
 	// Unit Tests
-	CheckServer *subcommand `arg:"subcommand:check-server" help:"Check the server address and credentials from the config, and exit"`
-	TestSerial  *subcommand `arg:"subcommand:test-serial" help:"Test the serial port connection and exit"`
-	TestADC     *subcommand `arg:"subcommand:test-adc" help:"Read and print the values from the ADC"`
-	TestOCD     *subcommand `arg:"subcommand:test-ocd" help:"Test Over Current Detection (OCD)"`
-	TestSCD     *subcommand `arg:"subcommand:test-scd" help:"Test Short Circuit Detection (SCD)"`
+	CheckServer *subcommand       `arg:"subcommand:check-server" help:"Check the server address and credentials from the config, and exit"`
+	Update      *subcommandUpdate `arg:"subcommand:update" help:"Install the latest release from GitHub if it is newer than this version, and exit"`
+	TestSerial  *subcommand       `arg:"subcommand:test-serial" help:"Test the serial port connection and exit"`
+	TestADC     *subcommand       `arg:"subcommand:test-adc" help:"Read and print the values from the ADC"`
+	TestOCD     *subcommand       `arg:"subcommand:test-ocd" help:"Test Over Current Detection (OCD)"`
+	TestSCD     *subcommand       `arg:"subcommand:test-scd" help:"Test Short Circuit Detection (SCD)"`
 
 	// Sequences
 	RunChargeSeq        *subcommandDuration `arg:"subcommand:run-charge-seq" help:"Run the charge sequence and exit"`
@@ -82,6 +87,10 @@ type Args struct {
 }
 
 type subcommand struct {
+}
+
+type subcommandUpdate struct {
+	DryRun bool `arg:"--dry-run" help:"Only say whether there is a newer release"`
 }
 
 type subcommandDuration struct {
@@ -124,6 +133,16 @@ func runMain() error {
 	if err != nil {
 		return err
 	}
+	// Updating by hand needs no server and no hardware. It installs the latest
+	// release even over a test build, which is what someone running it wants.
+	if args.Update != nil {
+		installed, err := updateSoftware(nil, true, args.Update.DryRun)
+		if err == nil && !installed && !args.Update.DryRun {
+			log.Info("Nothing to install.")
+		}
+		return err
+	}
+
 	server, err := serverFromConfig(cfg, args)
 	if err != nil {
 		return err
@@ -273,39 +292,148 @@ func runMain() error {
 	}
 
 	if args.RunFullTests != nil {
-		for {
-			// Anything a previous run couldn't hand over, because the network or
-			// the server was down, goes now.
-			uploadPending(server)
+		hw.solidLED(true, false, false)
+		hw.display.show("Battery tester", "Version "+version, "Starting")
 
-			// Run full test
-			err := runFullTest(hw, battStateChan, args, server)
+		// A new release goes in before any battery is tested, so every test
+		// runs on the latest software. Not being able to check (no network,
+		// GitHub down) isn't a reason not to test.
+		if cfg.Update.enabled() {
+			installed, err := updateSoftware(hw.display, false, false)
 			if err != nil {
-				log.Errorf("Full test failed/errored: %v", err)
-				hw.flashLED(200, 0, 0)
-			} else {
-				log.Info("Full test passed.")
-				hw.flashLED(0, 200, 0)
+				log.Errorf("Updating: %v", err)
 			}
-
-			// Wait for the pack to be unplugged before starting on the next one,
-			// so a finished test isn't immediately followed by another run on the
-			// same battery.
-			log.Info("Waiting for the battery to be unplugged.")
-			waitForBatteryRemoval(battStateChan)
-			log.Info("Battery unplugged.")
+			if installed {
+				// The package's postinstall restarts the service onto the new
+				// version, so this is only reached if that didn't happen.
+				// Exiting with an error has systemd start the new version.
+				return errors.New("installed an update, exiting so the new version is started")
+			}
+		} else {
+			log.Infof("Updates are turned off in %s.", args.ConfigPath)
 		}
+
+		runFullTests(hw, battStateChan, args, server)
 	}
 
 	return nil
 }
 
-func runFullTest(hw *hardware, battStateChan chan BatteryStatus, args Args, server serverConfig) error {
-	log.Info("=== Full Test Sequence Setup ===\n")
-	hw.solidLED(true, false, false)
+// runFullTests tests one battery after another, for as long as the tester runs.
+//
+// After a pass the next battery can go straight on: a battery with a different ID
+// starts a new test right away, and the tester goes back to waiting once the
+// passed one has been unplugged. After a failure nothing starts until the button
+// is held down. A pack that stopped talking partway through a test may start
+// talking again, and that mustn't quietly start a new test on it.
+func runFullTests(hw *hardware, battStateChan chan BatteryStatus, args Args, server serverConfig) {
+	var next *BatteryStatus
+	for {
+		// Anything a previous run couldn't hand over, because the network or
+		// the server was down, goes now.
+		uploadPending(server)
 
+		batteryState := waitForBattery(hw, battStateChan, next)
+		batteryID := int(batteryState.BatteryID)
+		checked, err := runFullTest(hw, battStateChan, args, server, batteryState)
+		if err != nil {
+			log.Errorf("Full test failed/errored: %v", err)
+			hw.flashLED(200, 0, 0)
+			hw.display.show(failedScreen(batteryID, err)...)
+			log.Infof("Hold the button for %s to start a new test.", buttonHoldDuration)
+			waitForButtonHold(hw, battStateChan)
+			log.Info("Button held, ready for a new battery.")
+			next = nil
+			continue
+		}
+
+		log.Info("Full test passed.")
+		hw.flashLED(0, 200, 0)
+		resultLine := "Checked by server"
+		if !checked {
+			resultLine = "Not uploaded"
+		}
+		hw.display.show(fmt.Sprintf("Battery %d", batteryID), "PASSED", resultLine, "Plug in a battery")
+		log.Info("Waiting for the battery to be unplugged or another one plugged in.")
+		next = waitForNextBattery(battStateChan, batteryState.BatteryID)
+		if next == nil {
+			log.Info("Battery unplugged.")
+		}
+	}
+}
+
+// waitForBattery shows the tester is ready and waits for a battery, unless one
+// has already turned up.
+func waitForBattery(hw *hardware, battStateChan chan BatteryStatus, next *BatteryStatus) BatteryStatus {
+	if next != nil {
+		log.Infof("Battery %d plugged in.", next.BatteryID)
+		return *next
+	}
 	log.Info("=== Waiting for battery to be plugged in ===")
-	batteryState := <-battStateChan
+	hw.solidLED(false, false, true)
+	hw.display.show("Plug in a battery", "", "", "Version "+version)
+	return <-battStateChan
+}
+
+// waitForNextBattery waits after a passed test, for either the battery to be
+// unplugged (nil) or a different battery to start reporting (its status).
+func waitForNextBattery(battStateChan chan BatteryStatus, testedID uint16) *BatteryStatus {
+	for {
+		select {
+		case s := <-battStateChan:
+			if s.BatteryID != testedID {
+				return &s
+			}
+		case <-time.After(batteryRemovedAfter):
+			return nil
+		}
+	}
+}
+
+// waitForButtonHold blocks until the button has been held down for
+// buttonHoldDuration, then turns the LED blue to show it can be let go. Battery
+// messages in the meantime are thrown away, so the next test starts on a fresh one.
+func waitForButtonHold(hw *hardware, battStateChan chan BatteryStatus) {
+	var heldSince time.Time
+	for {
+		select {
+		case <-battStateChan:
+		default:
+		}
+		if !hw.buttonPressed() {
+			heldSince = time.Time{}
+		} else if heldSince.IsZero() {
+			heldSince = time.Now()
+		} else if time.Since(heldSince) >= buttonHoldDuration {
+			hw.solidLED(false, false, true)
+			select {
+			case <-battStateChan:
+			default:
+			}
+			return
+		}
+		time.Sleep(buttonPollInterval)
+	}
+}
+
+// failedScreen is what the OLED shows for a failed test: which step it stopped
+// at, or that it was the server's checks that failed it.
+func failedScreen(batteryID int, err error) []string {
+	reason, detail := "FAILED", ""
+	var stepErr *stepError
+	if errors.As(err, &stepErr) {
+		reason = fmt.Sprintf("FAILED step %d of %d", stepErr.step, stepErr.steps)
+		detail = stepErr.name
+	} else if errors.As(err, new(serverVerdictError)) {
+		detail = "Server checks"
+	}
+	return []string{fmt.Sprintf("Battery %d", batteryID), reason, detail, "Hold button 3s"}
+}
+
+// runFullTest tests the battery that sent batteryState, and uploads the run.
+// checked says whether the server's verdict is in the result: a run that couldn't
+// be uploaded is judged on the test sequence alone.
+func runFullTest(hw *hardware, battStateChan chan BatteryStatus, args Args, server serverConfig, batteryState BatteryStatus) (checked bool, err error) {
 	log.Infof("Battery detected: %s\n", batteryState)
 	hw.flashLED(0, 0, 1000)
 
@@ -325,7 +453,7 @@ func runFullTest(hw *hardware, battStateChan chan BatteryStatus, args Args, serv
 
 	resultsDir := filepath.Join(testDataDir, resultsFolderName)
 	if err := os.MkdirAll(resultsDir, 0o755); err != nil {
-		return fmt.Errorf("error creating results directory: %v", err)
+		return false, fmt.Errorf("error creating results directory: %v", err)
 	}
 	log.Infof("Saving results to: %s", resultsDir)
 	time.Sleep(time.Second)
@@ -349,17 +477,18 @@ func runFullTest(hw *hardware, battStateChan chan BatteryStatus, args Args, serv
 	log.Infof("Zipping results to: %s", zipPath)
 	if err := zipDir(resultsDir, zipPath); err != nil {
 		log.Errorf("zipping results directory: %v", err)
-		return testErr
+		return false, testErr
 	}
 
 	log.Infof("Uploading %s", filepath.Base(zipPath))
+	hw.display.show(fmt.Sprintf("Battery %d", batteryID), "Uploading results")
 	verdict, err := uploadRun(server, zipPath, batteryID)
 	if err != nil {
 		// The zip stays in testDataDir and the next run will offer it again, so
 		// a server that's down doesn't cost the run's data. The sequence itself
 		// is what it is, so its own result still stands.
 		log.Errorf("Uploading run: %v", err)
-		return testErr
+		return false, testErr
 	}
 	verdict.log()
 
@@ -368,10 +497,10 @@ func runFullTest(hw *hardware, battStateChan chan BatteryStatus, args Args, serv
 	// its verdict decides the run, and a failing one flashes red like any other
 	// failure.
 	if testErr == nil {
-		return verdict.verdictError()
+		return true, verdict.verdictError()
 	}
 
-	return testErr
+	return true, testErr
 }
 
 // runFolderName is the name a run is known by, on the tester and on the server,
@@ -397,85 +526,104 @@ func batteryIDFromRunName(name string) (int, error) {
 // stranded by the rename.
 var runNamePattern = regexp.MustCompile(`^Battery_(\d+)(?:_Tester_[A-Za-z0-9.-]+)?_+Time_`)
 
-// waitForBatteryRemoval blocks until the pack has stopped reporting for
-// batteryRemovedAfter, i.e. it has been unplugged from the tester.
-func waitForBatteryRemoval(battStateChan chan BatteryStatus) {
-	for {
-		select {
-		case <-battStateChan:
-		case <-time.After(batteryRemovedAfter):
-			return
-		}
-	}
+// testStep is one step of the full test.
+type testStep struct {
+	name string // short enough for the OLED, about 20 characters
+	run  func() error
 }
+
+// stepError is the full test stopping at a step.
+type stepError struct {
+	step, steps int
+	name        string
+	err         error
+}
+
+func (e *stepError) Error() string {
+	return fmt.Sprintf("step %d of %d (%s): %v", e.step, e.steps, e.name, e.err)
+}
+
+func (e *stepError) Unwrap() error { return e.err }
 
 // runTestSteps runs the test sequence itself, recording what it finds in results
 // and its readings in resultsDir.
+//
+// A step only stops the test for something that makes carrying on unsafe or
+// pointless: a protection test failing, the battery going quiet, the hardware
+// failing, or a step timing out. Whether the pack is good enough -- its capacity,
+// how well its cells match, where it settled for storage -- is for the server to
+// judge from the readings, so its limits can change without updating testers.
 func runTestSteps(hw *hardware, battStateChan chan BatteryStatus, args Args, results *testResults, resultsDir string) error {
 	testDuration := args.RunFullTests.Duration
 
-	step := 1
-	log.Infof("=== Step %d: Waiting for cells to be balanced ===", step)
-	if err := hw.waitForCellsToBalance(battStateChan, resultsDir, testDuration); err != nil {
-		return fmt.Errorf("error waiting for cells to balance: %v", err)
-	}
-	time.Sleep(time.Second)
-
-	step++
-	log.Infof("=== Step %d: Initial Battery Discharge ===", step)
-	if err := hw.runDischargeSeq(battStateChan, resultsDir, "initial_discharge", 4, testDuration, true); err != nil {
-		return fmt.Errorf("charge step failed: %v", err)
-	}
-	time.Sleep(time.Second)
-
-	step++
-	log.Infof("=== Step %d: Full Battery Charge ===", step)
-	if err := hw.runChargeSeq(battStateChan, 0, resultsDir, "full_charge", testDuration); err != nil {
-		return fmt.Errorf("charge step failed: %v", err)
-	}
-	time.Sleep(time.Second)
-
-	step++
-	log.Infof("=== Step %d: Checking over-current discharge protection at 3A ===", step)
-	pass, err := hw.overCurrentDischargeTest(battStateChan)
-	if err != nil {
-		return fmt.Errorf("OCD test errored: %v", err)
-	}
-	results.OCDPassed = pass
-	time.Sleep(time.Second)
-
-	step++
-	log.Infof("=== Step %d: Checking short circuit protection ===", step)
-	pass, err = hw.testShortCircuit(battStateChan)
-	if err != nil {
-		return fmt.Errorf("short circuit test errored: %v", err)
-	}
-	results.SCDPassed = pass
-	time.Sleep(time.Second)
-
-	step++
-	log.Infof("=== Step %d: Discharging battery at 2A ===", step)
-	if err := hw.runDischargeSeq(battStateChan, resultsDir, "full_discharge", 4, testDuration, false); err != nil {
-		return fmt.Errorf("discharge step failed: %v", err)
-	}
-	time.Sleep(time.Second)
-
-	step++
-	log.Infof("=== Step %d: Charging to Storage voltage (20-30%% SOC) ===", step)
-	// Slightly tighter voltage range so it should pass after it has settled down.
-	minVolt := defaultSOCMinVolt + 0.2*(defaultSOCMaxVolt-defaultSOCMinVolt)
-	maxVolt := defaultSOCMaxVolt - 0.2*(defaultSOCMaxVolt-defaultSOCMinVolt)
-	if err := hw.runStorageSeq(battStateChan, resultsDir, minVolt, maxVolt, testDuration); err != nil {
-		return fmt.Errorf("storage charge step failed: %v", err)
-	}
-	time.Sleep(time.Second)
-
-	step++
-	log.Infof("=== Step %d: Monitoring ===", step)
-	if err := hw.runMonitorTest(battStateChan, resultsDir, testDuration); err != nil {
-		return fmt.Errorf("monitor step failed: %v", err)
+	steps := []testStep{
+		{"Balancing cells", func() error {
+			// Kept as a gate: the capacity readings of a pack that starts out
+			// unbalanced would be misleading.
+			return hw.waitForCellsToBalance(battStateChan, resultsDir, testDuration)
+		}},
+		{"Initial discharge", func() error {
+			return hw.runDischargeSeq(battStateChan, resultsDir, "initial_discharge", 4, testDuration, true)
+		}},
+		{"Full charge", func() error {
+			return hw.runChargeSeq(battStateChan, 0, resultsDir, "full_charge", testDuration)
+		}},
+		{"Over-current test", func() error {
+			log.Info("Checking over-current discharge protection at 3A.")
+			pass, err := hw.overCurrentDischargeTest(battStateChan)
+			results.OCDPassed = pass
+			if err != nil {
+				return fmt.Errorf("OCD test errored: %v", err)
+			}
+			if !pass {
+				// Discharging a pack whose protection doesn't work for the
+				// rest of the test isn't safe.
+				return errors.New("over-current protection test failed")
+			}
+			return nil
+		}},
+		{"Short circuit test", func() error {
+			pass, err := hw.testShortCircuit(battStateChan)
+			results.SCDPassed = pass
+			if err != nil {
+				return fmt.Errorf("short circuit test errored: %v", err)
+			}
+			if !pass {
+				return errors.New("short circuit protection test failed")
+			}
+			return nil
+		}},
+		{"Discharge at 2A", func() error {
+			return hw.runDischargeSeq(battStateChan, resultsDir, "full_discharge", 4, testDuration, false)
+		}},
+		{"Storage charge", func() error {
+			// Charging to storage voltage (20-30% SOC), in a slightly tighter
+			// window so it should still be inside it once it has settled.
+			minVolt := defaultSOCMinVolt + 0.2*(defaultSOCMaxVolt-defaultSOCMinVolt)
+			maxVolt := defaultSOCMaxVolt - 0.2*(defaultSOCMaxVolt-defaultSOCMinVolt)
+			err := hw.runStorageSeq(battStateChan, resultsDir, minVolt, maxVolt, testDuration)
+			if errors.As(err, new(storageWindowError)) {
+				// Where the pack settled is in the readings for the server
+				// to judge. It's no reason to skip the monitoring.
+				log.Warnf("Storage charge didn't leave the pack in the storage window, carrying on: %v", err)
+				return nil
+			}
+			return err
+		}},
+		{"Monitoring", func() error {
+			return hw.runMonitorTest(battStateChan, resultsDir, testDuration)
+		}},
 	}
 
+	for i, step := range steps {
+		n := i + 1
+		log.Infof("=== Step %d of %d: %s ===", n, len(steps), step.name)
+		hw.display.showStep(results.BatteryID, n, len(steps), step.name)
+		if err := step.run(); err != nil {
+			return &stepError{step: n, steps: len(steps), name: step.name, err: err}
+		}
+		time.Sleep(time.Second)
+	}
 	return nil
 }
 

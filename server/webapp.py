@@ -67,7 +67,7 @@ RUN_NAME_SHAPE = "Battery_<id>_Tester_<name>_Time_<YYYY-MM-DD_HH-MM-SS>"
 # Anything a tester name must not carry into a run name, which is a filename.
 SAFE_TESTER_RE = re.compile(r"[^A-Za-z0-9.-]+")
 
-NO_CSVS_FOUND = ("No full_charge_*.csv, full_discharge_*.csv or "
+NO_CSVS_FOUND = ("No balancing_*.csv, full_charge_*.csv, full_discharge_*.csv or "
                  "monitoring_*.csv found in that zip.")
 
 
@@ -77,22 +77,10 @@ def error_page(message):
 
 
 def extract_dfs(zf):
-    """Pull the charge/discharge/monitor CSVs out of the zip, matching
-    plot_results.process_zip()'s ZIP_TARGETS matching.
+    """The CSVs to check and draw from a run zip, the same ones
+    plot_results.py picks (plot_results.extract_zip_dfs).
     """
-    names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
-    dfs, titles = {}, {}
-    for needle, profile in plot_results.ZIP_TARGETS:
-        matches = [n for n in names if needle in os.path.basename(n)]
-        if not matches:
-            continue
-        with zf.open(matches[0]) as f:
-            df = plot_results.load_df(f)
-        if df is None:
-            continue
-        dfs[profile] = df
-        titles[profile] = f"{profile.capitalize()}: {os.path.basename(matches[0])}"
-    return dfs, titles
+    return plot_results.extract_zip_dfs(zf, log=app.logger.info)
 
 
 def get_uploaded_zip():
@@ -124,10 +112,22 @@ PROFILE_CHECKERS = {
 }
 
 
+# The profiles that are checked, in ZIP_TARGETS order. A run without one of
+# these has "missing" readings; graph-only profiles like balance never count.
+CHECKED_PROFILES = [p for _, p in plot_results.ZIP_TARGETS
+                    if p not in plot_results.GRAPH_ONLY_PROFILES]
+
+
 def verdict_for_dfs(dfs, run_name):
-    """Run every profile's checks over the CSVs found in a run."""
+    """Run every profile's checks over the CSVs found in a run.
+
+    "graphs" is every profile the summary image draws, checked or not, so the
+    page knows there's an image even for a run that only got as far as balancing.
+    """
     profiles = {}
     for profile, df in dfs.items():
+        if profile not in PROFILE_CHECKERS:
+            continue
         t = df["timestamp"]
         value_fn, checks_fn = PROFILE_CHECKERS[profile]
         checks = checks_fn(df, t, value_fn(df, t))
@@ -138,9 +138,11 @@ def verdict_for_dfs(dfs, run_name):
                       for c in checks],
         }
 
-    missing = [profile for _, profile in plot_results.ZIP_TARGETS if profile not in dfs]
-    overall = "PASS" if all(p["overall"] == "PASS" for p in profiles.values()) else "FAIL"
-    return {"run": run_name, "overall": overall, "profiles": profiles, "missing": missing}
+    missing = [profile for profile in CHECKED_PROFILES if profile not in dfs]
+    # Nothing checked is a run that stopped too early to judge, not a pass.
+    passed = profiles and all(p["overall"] == "PASS" for p in profiles.values())
+    return {"run": run_name, "overall": "PASS" if passed else "FAIL", "profiles": profiles,
+            "missing": missing, "graphs": list(dfs)}
 
 
 # ---------------------------------------------------------------- storage ----
@@ -463,7 +465,7 @@ def assess_run(raw, zf, zip_name, results):
         # Still worth keeping: a run that failed early has no full CSVs but
         # its readings are exactly what someone will want to look at.
         verdict = {"run": run_name, "overall": "FAIL", "profiles": {},
-                   "missing": [p for _, p in plot_results.ZIP_TARGETS]}
+                   "missing": list(CHECKED_PROFILES), "graphs": []}
     else:
         verdict = verdict_for_dfs(dfs, run_name)
 

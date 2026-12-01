@@ -4,18 +4,23 @@
 The CSV columns are those written by makeStateCSVWriter() in hardware.go.
 
 The plot layout depends on the run profile:
+    balance:    Temps / Cell voltages / Cell spread / % of time each cell bled
+    initial_discharge: as discharge, without checks (the pack as it arrived)
     discharge:  Temps / Discharge current / Pack voltage / Cell voltages
+    storage:    Temps / Current / Pack voltage / Cell voltages, against the
+                storage window, shaded by charge / settle / discharge
     charge:     Temps / Charge current (with phases) / Pack+Vbus / Cell voltages
     monitor:    Temps / Pack voltage (split at 6 h) / Cell voltages
 
 The profile is auto-detected from the CSV filename prefix
-(discharging_*, charging_*, monitoring_*) or set with --profile.
+(balancing_*, initial_discharge_*, storage_*, discharging_*, charging_*,
+monitoring_*) or set with --profile.
 
-Given a zip file (as produced for a battery run, containing
-full_charge_*.csv, full_discharge_*.csv and monitoring_*.csv among other
-files), the full charge, full discharge and monitoring graphs are extracted
-and combined side by side into a single 1920x1080 summary.png, saved to an
-output folder. Pass --profile to instead save just that one profile's graph.
+Given a zip file (as produced for a battery run), the graphs for each step it
+has readings for -- balancing, initial discharge, full charge, full discharge,
+storage and monitoring, in test order -- are combined into a single
+summary.png, three to a row (640x1080 each), saved to an output folder. The
+storage graph joins all of the step's storage_* CSVs into one timeline. Pass --profile to instead save just that one profile's graph.
 
 Usage:
     ./plot_results.py discharging_2026-07-02_10-30-00.csv
@@ -36,7 +41,11 @@ import numpy as np
 import pandas as pd
 from matplotlib.patches import Patch
 
-PROFILES = ("discharge", "charge", "monitor")
+PROFILES = ("balance", "initial_discharge", "charge", "discharge", "storage", "monitor")
+
+# Profiles that are only drawn: they have no pass/fail checks of their own, so
+# they never change a run's verdict, and a run without one isn't missing anything.
+GRAPH_ONLY_PROFILES = ("balance", "initial_discharge", "storage")
 
 TEMP_COLS = ["tempAHT_C", "tempBQ76920_C", "tempBQ25798_C"]
 CELL_COLS = ["cell1_mV", "cell2_mV", "cell3_mV"]
@@ -65,11 +74,42 @@ DISCHARGE_MAX_CELL_SPREAD_MV = 70
 
 MONITOR_MAX_PACK_DROP_MV = 10
 
-# Combined (charge/discharge/monitor side by side) zip summary image, at 1080p.
+# What the tester's balancing step works to (client/cmd/solar-battery-tester/
+# balance.go), drawn on the balance graph for reference. The battery firmware
+# starts bleeding the highest cell above a 60 mV spread and stops at 30 mV.
+BALANCE_START_MV = 60
+BALANCE_END_MV = 30
+BALANCE_MIN_CELL_MV = 3000
+BALANCE_SETTLE_H = 1
+BALANCE_RATE_WINDOW_H = 6
+BALANCE_MIN_RATE_MV_PER_H = 0.15
+
+# The storage window the tester's step 7 aims for (main.go runTestSteps and
+# hardware.go runStorageSeq): 20-30% SOC is 10.2-10.5 V resting, and the step
+# aims inside the middle 60% of that so the pack is still in it once settled.
+# Each cell should rest at its share of the window, give or take 50 mV.
+STORAGE_SOC_MIN_V = 10.2
+STORAGE_SOC_MAX_V = 10.5
+STORAGE_AIM_MIN_V = STORAGE_SOC_MIN_V + 0.2 * (STORAGE_SOC_MAX_V - STORAGE_SOC_MIN_V)
+STORAGE_AIM_MAX_V = STORAGE_SOC_MAX_V - 0.2 * (STORAGE_SOC_MAX_V - STORAGE_SOC_MIN_V)
+STORAGE_CELL_TOLERANCE_V = 0.05
+STORAGE_CELL_MIN_V = STORAGE_AIM_MIN_V / 3 - STORAGE_CELL_TOLERANCE_V
+STORAGE_CELL_MAX_V = STORAGE_AIM_MAX_V / 3 + STORAGE_CELL_TOLERANCE_V
+
+# Background colour for each part of the storage step, by CSV name.
+STORAGE_PHASE_COLORS = {"charge": "orange", "settle": "lightgray", "discharge": "skyblue"}
+
+# Combined zip summary image: the graphs three to a row, each 640x1080 (so the
+# three graphs of an older run are still one 1920x1080 row).
 COMBINED_DPI = 100
-COMBINED_FIGSIZE = (1920 / COMBINED_DPI, 1080 / COMBINED_DPI)
+COMBINED_GRAPHS_PER_ROW = 3
+COMBINED_GRAPH_WIDTH_PX = 640
+COMBINED_GRAPH_HEIGHT_PX = 1080
 
 FILENAME_PREFIXES = {
+    "balancing": "balance",
+    "initial_discharge": "initial_discharge",
+    "storage": "storage",
     "discharging": "discharge",
     "charging": "charge",
     "monitoring": "monitor",
@@ -200,6 +240,16 @@ def render_checks(ax, checks):
     return overall_pass
 
 
+def render_info(ax, lines):
+    """Fill a checks axis with a plain summary, for graphs that aren't
+    pass/fail, and print the same to stdout."""
+    text = "\n".join(lines)
+    ax.set_facecolor("aliceblue")
+    ax.text(0.01, 0.5, text, transform=ax.transAxes, fontsize=8,
+            family="monospace", va="center", ha="left")
+    print(text)
+
+
 def shade_failures(ax, t, mask, color="red", alpha=0.15):
     """Shade the x-regions of ax where a failure mask (aligned with t) is True."""
     mask = np.asarray(mask, dtype=bool)
@@ -265,8 +315,13 @@ def cells_panel(ax, df, t, autorange=False):
     ax.grid(True, alpha=0.3)
 
 
-def plot_discharge(df, t, title, fig=None):
-    """Discharge run: constant-current discharge through the HAT."""
+def plot_discharge(df, t, title, fig=None, checked=True):
+    """Discharge run: constant-current discharge through the HAT.
+
+    With checked=False (the initial discharge) the same graph is drawn with a
+    summary in place of the pass/fail checks and no failure shading: it shows
+    the pack as it arrived, which isn't held to any limit.
+    """
     capacity = discharged_mAh(df, t)
     print(f"Discharged capacity: {capacity:.0f} mAh")
 
@@ -281,7 +336,8 @@ def plot_discharge(df, t, title, fig=None):
     ax_dev = fig.add_subplot(gs[5], sharex=ax_temp)
 
     temps_panel(ax_temp, df, t)
-    shade_failures(ax_temp, t, df[TEMP_COLS].max(axis=1) > DISCHARGE_MAX_TEMP_C)
+    if checked:
+        shade_failures(ax_temp, t, df[TEMP_COLS].max(axis=1) > DISCHARGE_MAX_TEMP_C)
 
     # --- Discharge current (mA -> A, flipped so discharge is positive) ---
     ax_i.plot(t, -df["HAT_mA_Out"] / 1000, label="HAT out")
@@ -289,12 +345,13 @@ def plot_discharge(df, t, title, fig=None):
     ax_i.set_ylabel("Discharge (A)")
     ax_i.legend(loc="upper right", fontsize=8)
     ax_i.grid(True, alpha=0.3)
-    if capacity < DISCHARGE_MIN_CAPACITY_MAH:
+    if checked and capacity < DISCHARGE_MIN_CAPACITY_MAH:
         shade_panel(ax_i)
 
     pack_panel(ax_pack, df, t)
     cells_panel(ax_cell, df, t)
-    shade_failures(ax_cell, t, df[CELL_COLS].min(axis=1) / 1000 < DISCHARGE_MIN_CELL_V)
+    if checked:
+        shade_failures(ax_cell, t, df[CELL_COLS].min(axis=1) / 1000 < DISCHARGE_MIN_CELL_V)
 
     # --- Cell deviation from the average cell voltage (mV) ---
     # Beyond +/-75 mV the imbalance is not acceptable.
@@ -315,6 +372,19 @@ def plot_discharge(df, t, title, fig=None):
     # Cell spread while pack > threshold, matching discharge_checks()'s spread check.
     above_threshold = df["vbat_mV"] > DISCHARGE_PACK_SPREAD_THRESHOLD_MV
     spread_mV = df[cells].max(axis=1) - df[cells].min(axis=1)
+    if not checked:
+        duration_h = (t.iloc[-1] - t.iloc[0]).total_seconds() / 3600
+        render_info(ax_checks, [
+            f"Duration: {duration_h:.2f} h",
+            f"Discharged: {capacity:.0f} mAh (what the pack held on arrival)",
+            f"Pack: {df['vbat_mV'].iloc[0] / 1000:.3f} -> {df['vbat_mV'].iloc[-1] / 1000:.3f} V",
+            f"Lowest cell: {df[CELL_COLS].min().min():.0f} mV, "
+            f"max spread {spread_mV.max():.0f} mV",
+            f"Max temp: {df[TEMP_COLS].max().max():.1f} °C",
+        ])
+        fig.suptitle(f"{title}  —  {capacity:.0f} mAh")
+        fig.autofmt_xdate()
+        return fig
     shade_failures(ax_dev, t, above_threshold & (spread_mV > DISCHARGE_MAX_CELL_SPREAD_MV))
 
     overall_pass = render_checks(ax_checks, discharge_checks(df, t, capacity))
@@ -483,7 +553,233 @@ def plot_charge(df, t, title, fig=None):
     return fig
 
 
+# The cell colours on the cells panel (matplotlib's C0/C1/C2), reused to shade
+# which cell was being bled.
+CELL_COLORS = {"1": "C0", "2": "C1", "3": "C2"}
+
+
+def balance_rate_mV_per_h(df, t):
+    """How fast the cell spread fell over the tester's rate window, in mV/h
+    (positive = coming together), from readings after the settling hour.
+
+    Returns (rate, hours of readings it's from), or (None, 0) with too few.
+    """
+    settled = t >= t.iloc[0] + pd.Timedelta(hours=BALANCE_SETTLE_H)
+    window = t >= t.iloc[-1] - pd.Timedelta(hours=BALANCE_RATE_WINDOW_H)
+    use = settled & window
+    if use.sum() < 2:
+        return None, 0
+    hours = (t[use] - t[use].iloc[0]).dt.total_seconds() / 3600
+    spread = df.loc[use, CELL_COLS].max(axis=1) - df.loc[use, CELL_COLS].min(axis=1)
+    if hours.iloc[-1] <= 0:
+        return None, 0
+    slope = np.polyfit(hours, spread, 1)[0]
+    return -slope, hours.iloc[-1]
+
+
+def balance_info(df, t):
+    """What the balance graph reports. Not pass/fail: the tester has already
+    stopped a pack that couldn't balance, and the server judges the rest."""
+    spread = df[CELL_COLS].max(axis=1) - df[CELL_COLS].min(axis=1)
+    duration_h = (t.iloc[-1] - t.iloc[0]).total_seconds() / 3600
+    lines = [
+        f"Duration: {duration_h:.2f} h",
+        f"Cell spread: {spread.iloc[0]:.0f} -> {spread.iloc[-1]:.0f} mV "
+        f"(firmware balances {BALANCE_START_MV} -> {BALANCE_END_MV} mV)",
+        f"Lowest cell: {df[CELL_COLS].min().min():.0f} mV "
+        f"(tester stops below {BALANCE_MIN_CELL_MV} mV)",
+    ]
+    rate, hours = balance_rate_mV_per_h(df, t)
+    if rate is None:
+        lines.append(f"Spread trend: under {BALANCE_SETTLE_H} h of settled readings")
+    else:
+        trend = f"falling {rate:.2f}" if rate >= 0 else f"rising {-rate:.2f}"
+        lines.append(f"Spread trend: {trend} mV/h over the last {hours:.1f} h "
+                     f"(tester needs >= {BALANCE_MIN_RATE_MV_PER_H} mV/h "
+                     f"over {BALANCE_RATE_WINDOW_H} h)")
+    if "cellBalancing" in df.columns:
+        bleeding = df["cellBalancing"]
+        total = len(df)
+        parts = [f"cell {c} {100 * (bleeding.str.contains(c)).sum() / total:.0f}%"
+                 for c in CELL_COLORS]
+        lines.append("Time being bled: " + ", ".join(parts))
+    return lines
+
+
+def plot_balance(df, t, title, fig=None):
+    """Balancing run: the pack idle while its firmware bleeds the high cell.
+
+    Graph only -- there are no pass/fail checks. Newer CSVs record which cell
+    the firmware is bleeding; the bottom panel shows how much of each 10 minutes
+    each cell was bled, in that cell's colour (the firmware swaps between high
+    cells every few seconds, so a per-reading view is just noise).
+    """
+    has_bleed = "cellBalancing" in df.columns
+    if fig is None:
+        fig = plt.figure(figsize=(12, 11.8 if has_bleed else 9.8))
+    ratios = [0.45, 1, 1, 1] + ([0.7] if has_bleed else [])
+    gs = fig.add_gridspec(len(ratios), 1, height_ratios=ratios)
+    ax_info = add_checks_axis(fig, gs, 0)
+    ax_temp = fig.add_subplot(gs[1])
+    ax_cell = fig.add_subplot(gs[2], sharex=ax_temp)
+    ax_spread = fig.add_subplot(gs[3], sharex=ax_temp)
+
+    temps_panel(ax_temp, df, t)
+
+    cells_panel(ax_cell, df, t, autorange=True)
+    # The tester's 3 V floor only when a cell gets near it, so it doesn't
+    # squash a healthy pack's cells into a sliver at the top.
+    if df[CELL_COLS].min().min() < BALANCE_MIN_CELL_MV + 300:
+        ax_cell.axhline(BALANCE_MIN_CELL_MV / 1000, color="red", linewidth=1)
+        shade_failures(ax_cell, t, df[CELL_COLS].min(axis=1) < BALANCE_MIN_CELL_MV)
+
+    # --- Cell spread (max - min, mV), with what the firmware works between ---
+    spread = df[CELL_COLS].max(axis=1) - df[CELL_COLS].min(axis=1)
+    ax_spread.plot(t, spread, color="black", label="Spread")
+    ax_spread.axhline(BALANCE_START_MV, color="gray", linestyle="--", linewidth=1)
+    ax_spread.axhline(BALANCE_END_MV, color="gray", linestyle=":", linewidth=1)
+    ax_spread.set_ylim(0, max(BALANCE_START_MV + 10, spread.max() * 1.1))
+    ax_spread.set_ylabel("Spread (mV)")
+    ax_spread.legend(loc="upper right", fontsize=8)
+    ax_spread.grid(True, alpha=0.3)
+    ax_last = ax_spread
+
+    if has_bleed:
+        ax_bleed = fig.add_subplot(gs[4], sharex=ax_temp)
+        for cell, color in CELL_COLORS.items():
+            bled = df["cellBalancing"].str.contains(cell).astype(float)
+            pct = 100 * bled.rolling(SMOOTH_WINDOW // 10, min_periods=1).mean()
+            ax_bleed.plot(t, pct, color=color, label=f"cell{cell}")
+        ax_bleed.set_ylim(-5, 105)
+        ax_bleed.set_ylabel("Bled (% of 10 min)")
+        ax_bleed.legend(loc="upper right", fontsize=8)
+        ax_bleed.grid(True, alpha=0.3)
+        ax_last = ax_bleed
+    ax_last.set_xlabel("Time")
+
+    # A pack that's already balanced passes on its first reading or two, which
+    # would otherwise be invisible dots on a time axis years wide.
+    if len(df) < 10:
+        for ax in (ax_temp, ax_cell, ax_spread):
+            for line in ax.get_lines():
+                if len(line.get_xdata()) == len(df):
+                    line.set_marker("o")
+        ax_temp.set_xlim(t.iloc[0] - pd.Timedelta(minutes=1), t.iloc[-1] + pd.Timedelta(minutes=1))
+        ax_cell.set_ylim(df[CELL_COLS].min().min() / 1000 - 0.02,
+                         df[CELL_COLS].max().max() / 1000 + 0.02)
+
+    render_info(ax_info, balance_info(df, t))
+
+    fig.suptitle(title)
+    fig.autofmt_xdate()
+    return fig
+
+
+def plot_initial_discharge(df, t, title, fig=None):
+    """The first discharge, of the pack as it arrived: graph only."""
+    return plot_discharge(df, t, title, fig=fig, checked=False)
+
+
+def storage_phase(csv_name):
+    """Which part of the storage step a storage_* CSV is from."""
+    base = os.path.basename(csv_name)
+    for phase in STORAGE_PHASE_COLORS:
+        if base.startswith(f"storage_{phase}"):
+            return phase
+    return "settle"
+
+
+def storage_info(df, t):
+    phases = df["phase"]
+    # Each settle CSV is one attempt; the readings at the end of the last one
+    # are where the pack came to rest.
+    attempts = df.loc[phases == "settle", "part"].nunique()
+    lines = [f"Duration: {(t.iloc[-1] - t.iloc[0]).total_seconds() / 3600:.2f} h, "
+             f"{attempts} settle attempt{'s' if attempts != 1 else ''}"]
+    settles = df[phases == "settle"]
+    if settles.empty:
+        lines.append("Never settled: the step stopped while charging")
+        return lines
+    last = settles[settles["part"] == settles["part"].iloc[-1]].iloc[-1]
+    rest_v = last["vbat_mV"] / 1000
+    in_window = STORAGE_SOC_MIN_V <= rest_v <= STORAGE_SOC_MAX_V
+    lines.append(f"Rested at {rest_v:.3f} V: {'inside' if in_window else 'OUTSIDE'} "
+                 f"{STORAGE_SOC_MIN_V}-{STORAGE_SOC_MAX_V} V "
+                 f"(aiming for {STORAGE_AIM_MIN_V:.2f}-{STORAGE_AIM_MAX_V:.2f} V)")
+    cells = [last[c] / 1000 for c in CELL_COLS]
+    out = [f"cell{i + 1}" for i, v in enumerate(cells)
+           if not STORAGE_CELL_MIN_V <= v <= STORAGE_CELL_MAX_V]
+    lines.append("Cells: " + ", ".join(f"{v:.3f}" for v in cells) + " V, "
+                 + (f"{', '.join(out)} outside" if out else "all inside")
+                 + f" {STORAGE_CELL_MIN_V:.3f}-{STORAGE_CELL_MAX_V:.3f} V")
+    return lines
+
+
+def plot_storage(df, t, title, fig=None):
+    """Storage step: charged past the window, left to settle, then topped up or
+    discharged until it rests in the window. Graph only.
+
+    df is all of the step's storage_* CSVs in order (load_storage_df), with a
+    "phase" column (charge / settle / discharge) the background is shaded by.
+    """
+    if "phase" not in df.columns:
+        df = df.assign(phase="settle", part=0)
+    if fig is None:
+        fig = plt.figure(figsize=(12, 11.8))
+    gs = fig.add_gridspec(5, 1, height_ratios=[0.45, 1, 1, 1, 1])
+    ax_info = add_checks_axis(fig, gs, 0)
+    ax_temp = fig.add_subplot(gs[1])
+    ax_i = fig.add_subplot(gs[2], sharex=ax_temp)
+    ax_pack = fig.add_subplot(gs[3], sharex=ax_temp)
+    ax_cell = fig.add_subplot(gs[4], sharex=ax_temp)
+
+    temps_panel(ax_temp, df, t)
+
+    # --- Current: into the pack positive, drawn by the HAT negative ---
+    ax_i.plot(t, df["ibat_mA"] / 1000, label="Ibat")
+    ax_i.plot(t, df["HAT_mA_Out"] / 1000, label="HAT out")
+    ax_i.set_ylabel("Current (A)")
+    ax_i.grid(True, alpha=0.3)
+
+    # --- Pack voltage against the storage window ---
+    ax_pack.axhspan(STORAGE_SOC_MIN_V, STORAGE_SOC_MAX_V, color="green", alpha=0.12)
+    ax_pack.axhspan(STORAGE_AIM_MIN_V, STORAGE_AIM_MAX_V, color="green", alpha=0.18)
+    ax_pack.plot(t, df["vbat_mV"] / 1000, label="Vbat")
+    ax_pack.set_ylabel("Pack (V)")
+    ax_pack.legend(loc="upper right", fontsize=8)
+    ax_pack.grid(True, alpha=0.3)
+
+    # --- Cells against their share of the window ---
+    ax_cell.axhspan(STORAGE_CELL_MIN_V, STORAGE_CELL_MAX_V, color="green", alpha=0.15)
+    for cell in CELL_COLS:
+        ax_cell.plot(t, df[cell] / 1000, label=cell.split("_")[0])
+    ax_cell.set_ylabel("Cell (V)")
+    ax_cell.set_xlabel("Time")
+    ax_cell.legend(loc="upper right", fontsize=8)
+    ax_cell.grid(True, alpha=0.3)
+
+    # Background by phase, one span per CSV.
+    seen = {}
+    for _, part in df.groupby("part", sort=False):
+        phase = part["phase"].iloc[0]
+        for ax in (ax_i, ax_pack, ax_cell):
+            span = ax.axvspan(t[part.index[0]], t[part.index[-1]],
+                              color=STORAGE_PHASE_COLORS[phase], alpha=0.15, zorder=0)
+        seen.setdefault(phase, span)
+    handles, labels = ax_i.get_legend_handles_labels()
+    ax_i.legend(handles + list(seen.values()), labels + list(seen.keys()),
+                loc="upper right", fontsize=8)
+
+    render_info(ax_info, storage_info(df, t))
+    fig.suptitle(title)
+    fig.autofmt_xdate()
+    return fig
+
+
 PLOTTERS = {
+    "balance": plot_balance,
+    "initial_discharge": plot_initial_discharge,
+    "storage": plot_storage,
     "discharge": plot_discharge,
     "charge": plot_charge,
     "monitor": plot_monitor,
@@ -492,10 +788,16 @@ PLOTTERS = {
 # Files to pull out of a run zip: (substring to match in the CSV's basename,
 # profile to plot it with, name used for the output PNG).
 ZIP_TARGETS = (
+    ("balancing", "balance"),
+    ("initial_discharge", "initial_discharge"),
     ("full_charge", "charge"),
     ("full_discharge", "discharge"),
+    ("storage_", "storage"),
     ("monitoring", "monitor"),
 )
+
+# Profiles drawn from every matching CSV joined in order, not just the first.
+MULTI_CSV_PROFILES = ("storage",)
 
 
 def load_df(fileobj_or_path):
@@ -507,7 +809,59 @@ def load_df(fileobj_or_path):
         # Go's strconv.FormatBool writes lowercase "true"/"false", which pandas
         # doesn't auto-coerce to bool, so normalize explicitly.
         df["heater_on"] = df["heater_on"].astype(str).str.strip().str.lower() == "true"
+    if "cellBalancing" in df.columns:
+        # Empty means no cell, which pandas otherwise reads as NaN; and a lone
+        # cell number would be read as a number.
+        df["cellBalancing"] = df["cellBalancing"].fillna("").astype(str).str.replace(".0", "", regex=False)
     return df
+
+
+def load_storage_df(named_dfs):
+    """Join the storage step's CSVs, [(name, df)] in the order they were
+    written, into one, tagging each reading with its phase and CSV ("part")."""
+    parts = []
+    for i, (name, df) in enumerate(named_dfs):
+        parts.append(df.assign(phase=storage_phase(name), part=i))
+    return pd.concat(parts, ignore_index=True)
+
+
+def extract_zip_dfs(zf, profiles=None, log=print):
+    """The dataframes to plot from a run zip: ({profile: df}, {profile: title})
+    in ZIP_TARGETS order, for whichever profiles (default all) it has readings
+    for. Shared by this script and the web app so they draw the same thing.
+    """
+    names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+    dfs, titles = {}, {}
+    for needle, profile in ZIP_TARGETS:
+        if profiles and profile not in profiles:
+            continue
+        # The tester names its CSVs <prefix>_<time>.csv, so in name order the
+        # storage step's are also in the order they were written... except
+        # that a charge, its settle and a discharge have different prefixes.
+        # Sorting on the time part puts them back in order.
+        matches = [n for n in names if os.path.basename(n).startswith(needle)]
+        matches.sort(key=lambda n: os.path.basename(n)[-23:])
+        if not matches:
+            continue
+        if profile not in MULTI_CSV_PROFILES:
+            matches = matches[:1]
+        loaded = []
+        for name in matches:
+            with zf.open(name) as f:
+                df = load_df(f)
+            if df is None:
+                log(f"No rows in {name}, skipping")
+                continue
+            loaded.append((name, df))
+        if not loaded:
+            continue
+        if profile == "storage":
+            dfs[profile] = load_storage_df(loaded)
+            titles[profile] = f"Storage: {len(loaded)} CSV{'s' if len(loaded) != 1 else ''}"
+        else:
+            name, dfs[profile] = loaded[0]
+            titles[profile] = f"{profile.replace('_', ' ').capitalize()}: {os.path.basename(name)}"
+    return dfs, titles
 
 
 def plot_and_save(df, profile, title, save_path):
@@ -520,14 +874,17 @@ def plot_and_save(df, profile, title, save_path):
 
 
 def plot_combined(dfs, titles, save_path):
-    """Charge/discharge/monitor graphs side by side in one 1080p image.
+    """The run's graphs in one image, three to a row in test order.
 
     dfs/titles: {profile: df/title}, for whichever profiles were found.
     """
-    fig = plt.figure(figsize=COMBINED_FIGSIZE, layout="constrained")
-    subfigs = fig.subfigures(1, len(dfs))
-    if len(dfs) == 1:
-        subfigs = [subfigs]
+    per_row = COMBINED_GRAPHS_PER_ROW
+    rows = -(-len(dfs) // per_row)
+    cols = min(len(dfs), per_row) if rows == 1 else per_row
+    fig = plt.figure(figsize=(cols * COMBINED_GRAPH_WIDTH_PX / COMBINED_DPI,
+                              rows * COMBINED_GRAPH_HEIGHT_PX / COMBINED_DPI),
+                     layout="constrained")
+    subfigs = np.atleast_1d(fig.subfigures(rows, cols)).ravel()
 
     for subfig, profile in zip(subfigs, dfs):
         df = dfs[profile]
@@ -560,28 +917,8 @@ def process_zip(zip_path, outdir, profile_override):
         save_dir = os.path.join(target_dir, zip_run_name(zf, zip_path))
         os.makedirs(save_dir, exist_ok=True)
 
-        names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
-
-        targets = ZIP_TARGETS
-        if profile_override:
-            targets = [(needle, prof) for needle, prof in ZIP_TARGETS
-                      if prof == profile_override]
-
-        dfs = {}
-        titles = {}
-        for needle, profile in targets:
-            matches = [n for n in names if needle in os.path.basename(n)]
-            if not matches:
-                print(f"No {needle} CSV found in {zip_path}, skipping")
-                continue
-            name = matches[0]
-            with zf.open(name) as f:
-                df = load_df(f)
-            if df is None:
-                print(f"No rows in {name}, skipping")
-                continue
-            dfs[profile] = df
-            titles[profile] = f"{profile.capitalize()}: {os.path.basename(name)}"
+        dfs, titles = extract_zip_dfs(
+            zf, [profile_override] if profile_override else None)
 
     if not dfs:
         sys.exit(f"No matching CSVs found in {zip_path}")

@@ -183,8 +183,10 @@ function renderRun(meta, summaryURL, zipURL) {
   detail.innerHTML = bits.join(" · ");
   renderResults(meta);
 
-  if (Object.keys(meta.profiles || {}).length === 0) {
-    summary.innerHTML = '<p class="muted">This run has no charge, discharge or monitor ' +
+  // Runs stored before "graphs" was recorded only had checked profiles drawn.
+  const graphs = meta.graphs || Object.keys(meta.profiles || {});
+  if (graphs.length === 0) {
+    summary.innerHTML = '<p class="muted">This run has no balancing, charge, discharge or monitor ' +
       'readings to plot — it stopped before they were recorded. The raw zip still has ' +
       'whatever it did record.</p>';
   } else if (!summaryURL) {
@@ -210,7 +212,7 @@ function renderRun(meta, summaryURL, zipURL) {
   // like any other href, given a name to save it under.
   const buttons = [];
   if (zipURL) buttons.push(`<a class="button" href="${zipURL}">Download raw zip</a>`);
-  if (summaryURL && Object.keys(meta.profiles || {}).length) {
+  if (summaryURL && graphs.length) {
     buttons.push(`<a class="button" href="${summaryURL}" ` +
       `download="${escapeHTML(meta.run)}.png">Download image</a>`);
   }

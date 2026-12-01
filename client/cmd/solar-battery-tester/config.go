@@ -36,6 +36,17 @@ import (
 // _release/config.toml.example for the file itself.
 type config struct {
 	Server serverSettings `toml:"server"`
+	Update updateSettings `toml:"update"`
+}
+
+// updateSettings is whether the tester installs new releases when it starts.
+type updateSettings struct {
+	// Missing means yes: a tester keeps itself up to date unless told not to.
+	Enabled *bool `toml:"enabled"`
+}
+
+func (u updateSettings) enabled() bool {
+	return u.Enabled == nil || *u.Enabled
 }
 
 // serverSettings is where finished runs get posted. An empty url turns
